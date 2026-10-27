@@ -90,12 +90,12 @@ test('the simulator serves the game sealed off', async () => {
 });
 
 // The SDK in a stand-in page: `answer(method, params)` plays Batiyao.
-function sdkWith(answer, { framed = true } = {}) {
+function sdkWith(answer, { framed = true, extra = {} } = {}) {
   const vm = require('node:vm');
   const fs = require('node:fs');
   const sent = [];
   let onMessage = null;
-  const win = { addEventListener: (type, fn) => { if (type === 'message') onMessage = fn; } };
+  const win = { addEventListener: (type, fn) => { if (type === 'message') onMessage = fn; }, ...extra };
   win.parent = framed ? {
     postMessage(msg) {
       sent.push(msg);
@@ -111,7 +111,7 @@ const code = (p) => p.then(() => 'resolved', (e) => e.code);
 
 test('pickImage and pickVideo check their options before asking Batiyao', async () => {
   const { Batiyao, sent } = sdkWith(() => ({ result: { status: 'cancelled' } }));
-  assert.strictEqual(Batiyao.version, '1.12.0');
+  assert.strictEqual(Batiyao.version, '1.13.0');
   for (const bad of [10, 5000, 1.5, '512']) assert.strictEqual(await code(Batiyao.pickImage({ max_size: bad })), 'INVALID');
   for (const bad of [0, 601, 'x', Infinity]) assert.strictEqual(await code(Batiyao.pickVideo({ max_seconds: bad })), 'INVALID');
   assert.strictEqual(sent.length, 0);
@@ -1158,6 +1158,163 @@ test('the simulator shows the TV page beside the phone, served like a TV gets it
     assert.ok(!html.includes('id="tv-frame"') && !html.includes('id="tv-button"'));
     assert.match(html, /const CAST = null;/);
     assert.strictEqual((await fetch('http://127.0.0.1:31094/tv/')).status, 404);
+  } finally {
+    plain.close();
+  }
+});
+
+// --- On a TV and one device at a time (SDK 1.13.0, app §126/§127)
+
+const TV = { version: 1, entry: 'tv.html', input: ['remote', 'gamepad'], players: { min: 1, max: 4 }, tier: 'b', purpose: 'The board game, played with the remote or a controller.' };
+const TV_CTX = { platform: 'tv', test_mode: false, input: ['remote'], screen: { width: 960, height: 540, dpr: 2, safe: { x: 48, y: 27 } }, tier: 'b', features: ['storage', 'tv'] };
+const tick = () => new Promise((r) => setImmediate(r));
+
+test('tv in the manifest: the server\'s rules', () => {
+  const files = readFolder(WINGBEAT);
+  const m = { ...JSON.parse(files.find((f) => f.path === 'manifest.json').data), orientation: 'landscape' };
+  const check = (extra, page = '<p>TV</p>') => {
+    let f = withFile(files, 'manifest.json', JSON.stringify({ ...m, ...extra }));
+    if (page !== null) f = withFile(f, 'tv.html', page);
+    return checkBundle(f).problems;
+  };
+  const has = (problems, s) => problems.some((p) => p.includes(s));
+  assert.deepStrictEqual(check({ tv: TV }), []);
+  assert.deepStrictEqual(check({ tv: { input: ['remote'], purpose: 'Played with the remote.' } }), [], 'entry, players, tier and version are optional');
+  assert.deepStrictEqual(check({ tv: TV, platforms: ['android', 'tv'] }), []);
+  assert.deepStrictEqual(check({ tv: { ...TV, input: ['gamepad'] }, requires: ['gamepad'] }), []);
+  assert.ok(has(check({ tv: TV }, null), "the TV entry tv.html isn't in the folder"));
+  assert.ok(has(check({ tv: 'yes' }), '"tv" is an object'));
+  assert.ok(has(check({ tv: { ...TV, size: 1 } }), '"tv" has unknown field "size"'));
+  assert.ok(has(check({ tv: { ...TV, version: 2 } }), '"tv" "version" must be 1'));
+  assert.ok(has(check({ tv: { ...TV, entry: 'tv.png' } }), '"tv" "entry" must be the path of an .html file'));
+  assert.ok(has(check({ tv: { ...TV, input: [] } }), '"tv" "input" lists at least one'));
+  assert.ok(has(check({ tv: { ...TV, input: ['phones'] } }), '"tv" "input" has "phones"'));
+  assert.ok(has(check({ tv: { ...TV, input: ['remote', 'remote'] } }), 'lists "remote" twice'));
+  assert.ok(has(check({ tv: { ...TV, input: ['gamepad'] } }), 'add "gamepad" to "requires"'));
+  assert.ok(has(check({ tv: { ...TV, input: ['remote'] }, requires: ['gamepad'] }), '"tv" "input" must list "gamepad"'));
+  for (const players of [{ min: 0, max: 2 }, { min: 3, max: 2 }, { min: 1, max: 17 }, 4]) assert.ok(has(check({ tv: { ...TV, players } }), '"tv" "players"'));
+  assert.ok(has(check({ tv: { ...TV, tier: 'c' } }), '"tv" "tier" must be "a"'));
+  assert.ok(has(check({ tv: { ...TV, purpose: 'TV' } }), '"tv.purpose" must be 10 to 140'));
+  assert.ok(has(check({ tv: TV, orientation: 'portrait' }), '"orientation" is "portrait", but a TV is landscape'));
+  for (const r of ['pickImage', 'share', 'cast']) assert.ok(has(check({ tv: TV, requires: [r] }), `"requires" has "${r}", which a TV doesn't have`));
+  assert.ok(has(check({ platforms: ['tv'] }), '"platforms" has "tv", so the manifest needs a "tv" block'));
+  assert.ok(has(check({ requires: ['gamepad'] }), '"requires" names a TV feature'));
+});
+
+test('tv on a TV: back answered within the rules, askText, input, closed', async () => {
+  const { Batiyao, sent, emit } = sdkWith((m, p) => (m === 'getContext' ? { result: TV_CTX } : m === 'tv.askText' ? { result: { text: 'Blue team' } } : { result: {} }));
+  // Nobody listens for Back: the SDK says "not handled" at once.
+  emit('back', { id: 'b1' });
+  assert.strictEqual(asJSON(sent.map((x) => [x.method, x.params])), '[["tv.backResult",{"id":"b1","handled":false}]]');
+  const got = [];
+  Batiyao.on('back', ({ id }) => { got.push(id); Batiyao.tv.backResult(id, true); });
+  emit('back', { id: 'b2' });
+  assert.deepStrictEqual(got, ['b2']);
+  assert.strictEqual(asJSON(sent[1].params), '{"id":"b2","handled":true}', 'answered without waiting for getContext');
+  assert.strictEqual(await code(Batiyao.tv.backResult('', true)), 'INVALID');
+  assert.strictEqual(await code(Batiyao.tv.backResult('b3', 'yes')), 'INVALID');
+  assert.strictEqual(await code(Batiyao.tv.askText({ title: '' })), 'INVALID');
+  assert.strictEqual(await code(Batiyao.tv.askText({ title: 'x'.repeat(61) })), 'INVALID');
+  assert.strictEqual(await code(Batiyao.tv.askText({ title: 'Team', kind: 'email' })), 'INVALID');
+  assert.strictEqual(await Batiyao.tv.askText({ title: 'Name your team', kind: 'name' }), 'Blue team');
+  assert.strictEqual(asJSON(sent.find((x) => x.method === 'tv.askText').params), '{"title":"Name your team","kind":"name"}');
+  assert.strictEqual(await Batiyao.supports('tv'), true);
+  assert.strictEqual(await Batiyao.supports('tv.askText'), true);
+  // A controller comes and goes: supports('gamepad') follows.
+  assert.strictEqual(await Batiyao.supports('gamepad'), false);
+  const inputs = [];
+  Batiyao.on('input', ({ input }) => inputs.push(input.join('+')));
+  emit('input', { input: ['remote', 'gamepad'] });
+  await tick();
+  assert.strictEqual(await Batiyao.supports('gamepad'), true);
+  emit('input', { input: ['remote'] });
+  await tick();
+  assert.strictEqual(await Batiyao.supports('gamepad'), false);
+  assert.deepStrictEqual(inputs, ['remote+gamepad', 'remote']);
+  const closed = [];
+  Batiyao.on('closed', (d) => closed.push(d.reason + ' ' + d.device_name));
+  emit('closed', { reason: 'opened_elsewhere', device_name: 'Living room TV' });
+  assert.deepStrictEqual(closed, ['opened_elsewhere Living room TV']);
+});
+
+test('tv off a TV does nothing, and asks nothing', async () => {
+  const phone = sdkWith((m) => (m === 'getContext' ? { result: { platform: 'android', features: ['pay'] } } : { result: {} }));
+  assert.strictEqual(await phone.Batiyao.tv.askText({ title: 'Name your team' }), null);
+  assert.strictEqual(asJSON(await phone.Batiyao.tv.backResult('b1', true)), '{}');
+  assert.strictEqual(await phone.Batiyao.supports('tv'), false);
+  assert.deepStrictEqual(phone.sent.map((x) => x.method), ['getContext', 'tv.backResult']);
+  const outside = sdkWith(() => ({}), { framed: false }).Batiyao;
+  assert.strictEqual(await outside.tv.askText({ title: 'Name your team' }), null);
+  assert.strictEqual(asJSON(await outside.tv.backResult('b1', false)), '{}');
+});
+
+test('the TV test view\'s remote keys are replayed as key events, only there', async () => {
+  const run = async (ctx, key) => {
+    const fired = [];
+    class KeyboardEvent { constructor(type, init) { this.type = type; Object.assign(this, init); } }
+    const body = { dispatchEvent: (e) => fired.push(e.type + ' ' + e.key + ' ' + e.keyCode + ' ' + e.bubbles) };
+    const { emit } = sdkWith((m) => (m === 'getContext' ? { result: ctx } : { result: {} }), { extra: { KeyboardEvent, document: { body, activeElement: body } } });
+    emit('key', { key, type: 'keydown' });
+    emit('key', { key, type: 'keyup' });
+    for (let i = 0; i < 5; i++) await tick();
+    return fired;
+  };
+  assert.deepStrictEqual(await run({ ...TV_CTX, test_mode: true }, 'ArrowLeft'), ['keydown ArrowLeft 37 true', 'keyup ArrowLeft 37 true']);
+  assert.deepStrictEqual(await run({ ...TV_CTX, test_mode: true }, 'Enter'), ['keydown Enter 13 true', 'keyup Enter 13 true']);
+  assert.deepStrictEqual(await run({ ...TV_CTX, test_mode: true }, 'MediaPlayPause'), ['keydown MediaPlayPause 179 true', 'keyup MediaPlayPause 179 true']);
+  assert.deepStrictEqual(await run({ ...TV_CTX, test_mode: true }, 'Backspace'), [], 'only the remote\'s keys (Back is the back event)');
+  assert.deepStrictEqual(await run({ ...TV_CTX, test_mode: false }, 'ArrowLeft'), [], 'not in a real run: a TV sends real keys');
+  assert.deepStrictEqual(await run({ platform: 'web', test_mode: true, features: [] }, 'ArrowLeft'), [], 'not off a TV');
+});
+
+test('the simulator runs a "tv" app on a simulated TV', async () => {
+  const fs = require('node:fs');
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'mini-tv-'));
+  for (const f of readFolder(WINGBEAT)) {
+    let data = f.data;
+    if (f.path === 'manifest.json') data = Buffer.from(JSON.stringify({ ...JSON.parse(f.data), orientation: 'landscape', tv: TV }));
+    fs.writeFileSync(path.join(dir, f.path), data);
+  }
+  fs.writeFileSync(path.join(dir, 'tv.html'), '<!doctype html><script src="batiyao-miniapp.js"></script><h1>TV</h1>');
+  const server = simulator.main([dir, '--port', '31093']);
+  await new Promise((r) => server.once('listening', r));
+  try {
+    const phone = await (await fetch('http://127.0.0.1:31093/')).text();
+    new (require('node:vm').Script)(phone.split('<script>')[1].split('</script>')[0]);
+    assert.ok(phone.includes('id="rtv"') && phone.includes('id="rt-go"') && phone.includes('const ON_TV = false;'));
+    assert.ok(phone.includes('src="/app/index.html"'));
+    const html = await (await fetch('http://127.0.0.1:31093/?device=tv&tier=b')).text();
+    new (require('node:vm').Script)(html.split('<script>')[1].split('</script>')[0]);
+    for (const s of ['<body class="tv-mode">', 'const ON_TV = true;', 'id="rt-screen"', 'allow="gamepad *; autoplay; fullscreen *"', 'id="rt-safe"', 'data-key="ArrowUp"', 'data-key="MediaPlayPause"', 'id="rt-back"', 'id="rt-hold"', 'id="rt-slow"', '<option value="b" selected>', 'id="elsewhere"', 'id="ask-sheet"', "case 'tv.backResult':", "case 'tv.askText':", "frame.src = '/tvapp/'", 'const TV_PROBLEMS = [];']) {
+      assert.ok(html.includes(s), s);
+    }
+    // The page's own Back rules, run against stand-ins.
+    const js = html.split('<script>')[1].split('</script>')[0];
+    assert.ok(js.includes("setTimeout(() => { if (backWait && backWait.id === id) { backWait = null; tvClose('the app didn\\'t answer Back within 300 ms"));
+    assert.ok(js.includes("if (backsInRow >= 3) return tvClose('the third Back in a row"));
+    // The TV run's files: the whole bundle, the TV helper in each page, gamepad allowed.
+    const page = await fetch('http://localhost:31093/tvapp/tv.html');
+    assert.strictEqual(page.status, 200);
+    assert.strictEqual(page.headers.get('permissions-policy'), 'gamepad=*');
+    const body = await page.text();
+    assert.ok(body.startsWith('<!doctype html><script>') && body.includes('post({hello:1})') && body.includes('spatnav'));
+    new (require('node:vm').Script)(simulator.TV_HELPER.replace(/^<script>|<\/script>$/g, ''));
+    assert.strictEqual((await fetch('http://localhost:31093/tvapp/index.html')).status, 200, 'a TV run is served the whole bundle');
+    assert.strictEqual((await fetch('http://localhost:31093/app/index.html')).headers.get('permissions-policy'), null);
+    assert.strictEqual((await fetch('http://localhost:31093/tvapp/%2e%2e/package.json')).status, 404);
+    // A broken block is reported on the page, as the upload would refuse it.
+    fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'))), orientation: 'portrait', tv: { ...TV, input: ['gamepad'] } }));
+    const bad = await (await fetch('http://127.0.0.1:31093/?device=tv')).text();
+    assert.ok(bad.includes('a TV is landscape') && bad.includes('add &quot;gamepad&quot; to &quot;requires&quot;'));
+  } finally {
+    server.close();
+  }
+  // Without "tv" there is no TV run, whatever the address says.
+  const plain = simulator.main([WINGBEAT, '--port', '31092']);
+  await new Promise((r) => plain.once('listening', r));
+  try {
+    const html = await (await fetch('http://127.0.0.1:31092/?device=tv')).text();
+    assert.ok(!html.includes('id="rtv"') && html.includes('const ON_TV = false;') && html.includes('const TVB = null;'));
   } finally {
     plain.close();
   }

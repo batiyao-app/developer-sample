@@ -164,10 +164,10 @@ from the internet. You host nothing. The full guide is at
 
 | | |
 |---|---|
-| [`miniapp-sdk/batiyao-miniapp.js`](miniapp-sdk/batiyao-miniapp.js) | The SDK (1.12.0): one file, copy it into your app. `ready`, `getContext` (with `link` when opened from an invite link), `storage`, `pay`, `share`, `pickImage`, `pickVideo`, `getNickname`, `db`, `multiplayer` (with `invite()`), `ai` (BGen pictures, BAudio sounds, Batiyao AI answers), `cast` (a TV view), `capability`, `supports`, `getPurchases`, `consume`, `close`. |
+| [`miniapp-sdk/batiyao-miniapp.js`](miniapp-sdk/batiyao-miniapp.js) | The SDK (1.13.0): one file, copy it into your app. `ready`, `getContext` (with `link` when opened from an invite link, and `input`, `screen` and `tier` on a TV), `storage`, `pay`, `share`, `pickImage`, `pickVideo`, `getNickname`, `db`, `multiplayer` (with `invite()`), `ai` (BGen pictures, BAudio sounds, Batiyao AI answers), `cast` (a TV view), `tv` (running on a TV itself: `backResult`, `askText`), `capability`, `supports`, `getPurchases`, `consume`, `close`, and the `closed` event (opened on another device). |
 | [`miniapp-sdk/batiyao-cast.js`](miniapp-sdk/batiyao-cast.js) | The TV page's SDK (1.2.0), for an app with a TV view: `BatiyaoCast.ready`, `send`, `on('message' \| 'ended')`. Your TV page's uncaught errors go to the casting phone's log (a TV has no console you can see). Sound on the TV starts by itself: nobody can tap a TV, and Batiyao lets the page play without a tap. |
 | [`miniapp/wingbeat/`](miniapp/wingbeat) | The sample game: saved best score, a consumable (golden feathers), a permanent purchase (night sky), and "Share my score" (a score card drawn on a canvas, offered with `share()`). Live on Batiyao — open Mini apps and play it. |
-| [`tools/miniapp-simulator.js`](tools/miniapp-simulator.js) | A stand-in for Batiyao on your machine: same sandbox, a payment sheet from your manifest, share and photo/video sheets, nicknames, a shared store and multiplayer across tabs, a TV beside the phone, a log of every SDK call. |
+| [`tools/miniapp-simulator.js`](tools/miniapp-simulator.js) | A stand-in for Batiyao on your machine: same sandbox, a payment sheet from your manifest, share and photo/video sheets, nicknames, a shared store and multiplayer across tabs, a TV beside the phone (casting), a simulated TV that runs the app with a remote (`/?device=tv`), "Open on another device", a log of every SDK call. |
 | [`tools/pack-miniapp.js`](tools/pack-miniapp.js) | Checks the folder against Batiyao's upload rules and zips it. |
 
 ```bash
@@ -236,7 +236,7 @@ The rules that shape the code:
   <https://developer.batiyao.com/miniapps.md> section 13.
 - **Where your app is offered.** Leave `"platforms"` out of the manifest
   and your app is offered everywhere: the Android app, the iPhone app and
-  batiyao.com. To leave some out, list the others:
+  batiyao.com (and Google TV, only with a `tv` block — see below). To leave some out, list the others:
   `"platforms": ["android", "web"]`. Batiyao may take an app off a platform
   too (app store rules, usually) and tells you if it does. Test runs are on
   the website and in the Android app; the iPhone app has none. Details:
@@ -277,6 +277,45 @@ The rules that shape the code:
   `state()` is `'disconnected'`. In the simulator the TV pane shows your TV
   page beside the phone, with Batiyao's TV button, a "TV connected" switch
   and a delay (or `/?cast_delay=300`, in milliseconds).
+- **Run on a TV** (SDK 1.13.0): your app itself on Google TV, played with the
+  remote or a game controller — a different thing from casting above, where
+  the phone runs your app. Opt in per version with a `tv` block:
+
+  ```json
+  "tv": { "entry": "tv.html", "input": ["remote"], "tier": "b", "purpose": "The board game, played with the remote." }
+  ```
+
+  `entry` is optional (your app's `entry` otherwise), `input` lists `remote`
+  and/or `gamepad` (no `remote` means `"requires": ["gamepad"]`), `players`
+  is optional, `tier` is `a` (4 GB TVs, the default) or `b` (every Google
+  TV), `purpose` is 10-140 characters. Not with `orientation: "portrait"`,
+  and not with a `requires` a TV lacks (`pickImage`, `pickVideo`, `share`,
+  `shareMedia`, `media.background`, `cast`, `ai.*`). The page sees 960 x
+  540 CSS px at devicePixelRatio 2 with a 48 x 27 safe area; the remote's
+  keys arrive as `keydown` (`ArrowUp`…, `Enter`, `Media*`; `preventDefault()`
+  the arrows you use or the TV's spatial navigation moves focus too). Back
+  never reaches the page:
+
+  ```js
+  Batiyao.on('back', ({ id }) => Batiyao.tv.backResult(id, closeMyMenu()));  // within 300 ms; false = Batiyao closes the app
+  Batiyao.on('input', ({ input }) => {});                                     // a controller came or went
+  const name = await Batiyao.tv.askText({ title: 'Name your team', kind: 'name' }); // typed on the phone; null if closed
+  ```
+
+  Off a TV these do nothing (`askText` resolves `null`). In the simulator,
+  "Runs on a TV" → **Run it on a simulated TV** (or `/?device=tv`): a
+  960 x 540 screen with the safe area, a remote (and your keyboard:
+  arrows, Enter, Backspace/Escape = Back, P = play/pause), Back's rules
+  (300 ms, held, three in a row), a tier-b switch and an approximate CPU
+  slow-down, your game controller, and a warning when an arrow key isn't
+  `preventDefault()`ed. Details:
+  <https://developer.batiyao.com/miniapps.md> section 16.
+- **One device at a time** (SDK 1.13.0): a person runs your app on one
+  device at a time. If they open it elsewhere, your app hears
+  `Batiyao.on('closed', ({ reason, device_name }) => …)` with
+  `opened_elsewhere`, its calls answer `RUN_ENDED`, and Batiyao closes it —
+  so save as you go. The simulator's **Open on another device** button
+  plays it. Details: section 17.
 - **Batiyao draws the payment sheet, not you.** Call `Batiyao.pay({ product })`
   from a tap; the price and wording come from your reviewed manifest.
 - **Batiyao draws the share sheet too.** `Batiyao.share({ image: canvas, text })`
@@ -496,7 +535,9 @@ sealed off and offers the picker, the SDK's option checks and
 `supports()` (including what an older Batiyao without `features` has), the
 nickname rules, the order a full shared store replaces records in, match
 codes, the simulator's leaderboard and matches, and casting: the manifest's
-`cast` rules, both SDKs' limits, and the simulator's TV pane.
+`cast` rules, both SDKs' limits, and the simulator's TV pane; and running
+on a TV: the manifest's `tv` rules, the SDK's `back` answer, `askText`,
+`input` and `closed`, the test view's remote keys, and the simulated TV.
 
 ## Links
 

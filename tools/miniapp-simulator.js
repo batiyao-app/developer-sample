@@ -78,6 +78,38 @@
 // what a real network does to your app: the Delay box, or /?cast_delay=300
 // (milliseconds). Reloading the app stops casting, as closing it does.
 //
+// Running ON a TV (SDK 1.13.0): when the manifest has a "tv" block, the
+// "Runs on a TV" pane offers to run the app as Batiyao on a Google TV does
+// (open /?device=tv): a 960 x 540 screen (CSS pixels; a real TV's
+// devicePixelRatio is 2, yours stays what it is) with the 5% safe area
+// drawn, loading tv.entry (or the app's entry) with the bundle's files
+// served as a TV launch serves them (Permissions-Policy gamepad=*), and
+// getContext() saying platform 'tv', input, screen and tier. A virtual
+// remote — arrows, OK, Back, Hold Back, Play/Pause, rewind and fast-forward,
+// or this page's keys: arrows, Enter, Backspace or Escape for Back, P, R, F —
+// reaches the app as the website's TV test view sends it (the 'key' event,
+// which the SDK replays as keydown/keyup). Click into the TV and your own
+// keyboard reaches it as a TV's remote does; Backspace and Escape are caught
+// there, as a TV never gives a page Back. Back is the 'back' event with
+// Batiyao's rules: answered "not handled", or not within 300 ms, and the app
+// is closed (here: closed and opened again); held for a second, or the third
+// Back in a row with no other key between, closes it whatever the app says.
+// The tier switch makes this a tier-b TV (a tier-a app is then refused, as
+// DEVICE_UNSUPPORTED missing ["tier"]); "Slow JavaScript down" makes the
+// app's animation-frame and timer callbacks take about 5x (tier a) or 8x
+// (tier b) as long, at most 60 frames a second — an approximation of the
+// TV's CPU (measured on a Streamer: about 5x slower than a Pixel 10), not of
+// its GPU or memory. A game controller connected to this computer is passed
+// through (the Gamepad API; 'input' fires when it comes or goes). A small
+// helper in each TV page warns in the log when an arrow key that the app
+// didn't preventDefault() would let the TV's spatial navigation move focus.
+// The "tv" block is checked as the server checks it at upload, on every load.
+//
+// One device at a time (SDK 1.13.0): "Open on another device" plays the
+// person opening the app elsewhere: the app hears 'closed' { reason:
+// 'opened_elsewhere', device_name }, every call after that answers
+// RUN_ENDED, and Batiyao closes the app; "Play here instead" takes it back.
+//
 // It is a convenience, not the judge: before you upload, test on Batiyao
 // itself (Built by me → your app → Test), which runs the real host.
 'use strict';
@@ -85,7 +117,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
-const { checkBundle, origins, sourceList, connectionAllowlist, originAllows } = require('../lib/miniapp-rules');
+const { checkBundle, origins, sourceList, connectionAllowlist, originAllows, checkTV, tvOf, validPath } = require('../lib/miniapp-rules');
 const netFetch = require('../lib/miniapp-net');
 const { readFolder } = require('./pack-miniapp');
 const social = require('../lib/miniapp-social');
@@ -110,6 +142,42 @@ const GUARD = '<script>(function(){["RTCPeerConnection","webkitRTCPeerConnection
   'try{var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"files");Object.defineProperty(HTMLInputElement.prototype,"files",{configurable:false,get:function(){return isF(this)?null:d.get.call(this)},set:function(){}})}catch(e){}' +
   'try{var ck=HTMLElement.prototype.click;Object.defineProperty(HTMLElement.prototype,"click",{configurable:false,writable:false,value:function(){if(isFL(this))return;return ck.apply(this,arguments)}})}catch(e){}' +
   'window.addEventListener("click",function(e){var t=e.target;if(!(t instanceof Element))return;var l=t.closest("label");if(isFL(t)||(l&&isFL(l)))e.preventDefault()},true)' +
+  '})();</script>';
+
+// In every page of a TV run (SDK 1.13.0): what makes this browser behave a
+// little more like a TV's WebView, and tells the simulator what a TV would
+// do. Back (Backspace or Escape) never reaches the page — it goes to the
+// simulator, which sends the 'back' event; an arrow key the app didn't
+// preventDefault() is reported (on a TV, spatial navigation would move focus
+// between the page's elements by itself); and, when asked, animation-frame
+// and timer callbacks are slowed down (each takes "slow" times as long, at
+// most 60 frames a second). It talks only to the simulator, with batiyaoSim
+// messages the SDK ignores.
+const TV_HELPER = '<script>(function(){var P=window.parent;if(!P||P===window)return;' +
+  'var post=function(o){o.batiyaoSim=1;try{P.postMessage(o,"*")}catch(e){}};' +
+  'var slow=1,last=0,now=function(){return performance.now()};' +
+  'var spin=function(ms){var end=now()+Math.min(ms,250);while(now()<end){}};' +
+  'var wrap=function(fn){return function(){var t=now();try{return fn.apply(this,arguments)}finally{if(slow>1)spin((now()-t)*(slow-1))}}};' +
+  'var raf=window.requestAnimationFrame.bind(window),caf=window.cancelAnimationFrame.bind(window),ids={},n=0;' +
+  'window.requestAnimationFrame=function(cb){if(typeof cb!=="function")return raf(cb);var me=++n,w=wrap(cb);var go=function(ts){if(slow>1&&ts!==last&&ts-last<15){ids[me]=raf(go);return}delete ids[me];last=ts;w(ts)};ids[me]=raf(go);return me};' +
+  'window.cancelAnimationFrame=function(id){if(ids[id]!==undefined){caf(ids[id]);delete ids[id]}};' +
+  'var st=window.setTimeout,si=window.setInterval;' +
+  'window.setTimeout=function(fn){var a=[].slice.call(arguments);if(typeof fn==="function")a[0]=wrap(fn);return st.apply(window,a)};' +
+  'window.setInterval=function(fn){var a=[].slice.call(arguments);if(typeof fn==="function")a[0]=wrap(fn);return si.apply(window,a)};' +
+  'window.addEventListener("message",function(e){if(e.source!==P||!e.data||e.data.batiyaoSim!==1)return;if(typeof e.data.slow==="number")slow=Math.max(1,Math.min(10,e.data.slow))});' +
+  'var typing=function(t){return !!t&&(t.isContentEditable||/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName||""))};' +
+  'var name=function(el){if(!el||el===document.body||el===document.documentElement)return "the page";var s=el.tagName.toLowerCase();if(el.id)s+="#"+el.id;else if(typeof el.className==="string"&&el.className.trim())s+="."+el.className.trim().split(/\\s+/)[0];return s};' +
+  'var isBack=function(e){return e.key==="Backspace"||e.key==="Escape"||e.key==="GoBack"||e.key==="BrowserBack"};' +
+  'window.addEventListener("keydown",function(e){' +
+  'if(isBack(e)&&e.isTrusted&&!typing(e.target)){e.preventDefault();e.stopImmediatePropagation();if(!e.repeat)post({back:"down"});return}' +
+  'var k=e.key;if(!e.repeat)post({key:k});' +
+  'if(!/^Arrow(Up|Down|Left|Right)$/.test(k)||typing(e.target))return;' +
+  'var before=document.activeElement;' +
+  'st(function(){if(e.defaultPrevented)return;var after=document.activeElement;var c=document.querySelectorAll("a[href],button,input,select,textarea,[tabindex],[contenteditable]").length;' +
+  'if(after!==before)post({spatnav:"moved",key:k,from:name(before),to:name(after)});else if(c)post({spatnav:"focusable",key:k,count:c})},0)' +
+  '},true);' +
+  'window.addEventListener("keyup",function(e){if(isBack(e)&&e.isTrusted&&!typing(e.target)){e.preventDefault();e.stopImmediatePropagation();post({back:"up"})}},true);' +
+  'post({hello:1})' +
   '})();</script>';
 
 // net: the declared addresses, as Batiyao names approved ones — data,
@@ -141,11 +209,34 @@ const castOf = (manifest) => {
   return c && typeof c === 'object' && !Array.isArray(c) && typeof c.entry === 'string' ? c : null;
 };
 
+// "tv" (SDK 1.13.0): the app running on a TV itself. Distinct from the
+// cast pane above (a phone showing a page on a TV).
+const RTV_PANE = (tv, onTV, problems, tier) => {
+  const esc = (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+  const entry = esc(typeof tv.entry === 'string' ? tv.entry : 'the app\'s entry');
+  const input = Array.isArray(tv.input) ? tv.input.map(esc).join(' + ') : '?';
+  const list = problems.length ? `<ul class="problems">${problems.map((p) => `<li>${esc(p)}</li>`).join('')}</ul>` : '<small>The "tv" block passes the upload checks.</small>';
+  if (!onTV) {
+    return `<div id="rtv"><b>Runs on a TV</b> <small>your manifest's "tv" block · ${entry} · ${input} · tier ${esc(tv.tier || 'a')}</small><br>
+<a id="rt-go" href="?device=tv">Run it on a simulated TV →</a><br>${list}</div>`;
+  }
+  return `<div id="rtv"><b>Runs on a TV (simulated)</b> <small>${entry} · plays with ${input} · needs tier ${esc(tv.tier || 'a')} · 960 × 540 CSS px; on a real TV devicePixelRatio is 2 (here it is your screen's — use your browser's device emulation with DPR 2 to see how sharp it is)</small><br>
+<a id="rt-back-phone" href="?">← Run it on the phone</a><br>${list}
+<div style="display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap;margin-top:6px">
+<div class="remote"><span></span><button data-key="ArrowUp" title="Up">▲</button><span></span><button data-key="ArrowLeft" title="Left">◀</button><button data-key="Enter" title="OK (Enter)">OK</button><button data-key="ArrowRight" title="Right">▶</button><button id="rt-back" title="Back (press; hold for a second to leave)">Back</button><button data-key="ArrowDown" title="Down">▼</button><button data-key="MediaPlayPause" title="Play/Pause">⏯</button></div>
+<div><button id="rt-hold" title="Back held for a second: Batiyao closes the app">Hold Back</button> <button data-key="MediaRewind" title="Rewind">⏪</button> <button data-key="MediaFastForward" title="Fast-forward">⏩</button><br>
+<label>This TV: <select id="rt-tier"><option value="a"${tier === 'a' ? ' selected' : ''}>tier a — 4 GB (Google TV Streamer)</option><option value="b"${tier === 'b' ? ' selected' : ''}>tier b — 2 GB (Chromecast with Google TV)</option></select></label><br>
+<label><input type="checkbox" id="rt-slow"> Slow JavaScript down like a TV (approximate: callbacks ×5 on tier a, ×8 on tier b, 60 fps)</label><br>
+<label><input type="checkbox" id="rt-safe-on" checked> Show the 5% safe area (48 × 27 px)</label><br>
+<span id="rt-pad"></span></div></div>
+<small>Keys on this page: arrows, Enter = OK, Backspace or Escape = Back (hold a second to leave), P = Play/Pause, R / F = rewind / fast-forward. Or click into the TV and type there, as the TV's remote reaches the page.</small></div>`;
+};
+
 const TV_PANE = (cast) => `<div id="tv"><b>TV (simulated)</b> <small>1920 × 1080, scaled · ${String(cast.entry).replace(/[<&"]/g, '')} · what Batiyao shows on a Chromecast or Apple TV</small><br>
 <label style="margin-left:0"><input type="checkbox" id="tv-connected"> TV connected</label><label>Delay <input type="number" id="tv-delay" min="0" max="5000" step="50" value="0" style="width:64px"> ms</label>
 <div id="tv-box"><iframe id="tv-frame" sandbox="allow-scripts" allow="autoplay" src="about:blank" title="TV"></iframe><div id="tv-cover">Batiyao</div><div id="tv-from">From your phone · Batiyao</div></div></div>`;
 
-const HOST_PAGE = (manifest) => `<!doctype html>
+const HOST_PAGE = (manifest, opts = {}) => `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${manifest.name.replace(/[<&]/g, '')} — mini app simulator</title>
 <style>
@@ -174,10 +265,28 @@ const HOST_PAGE = (manifest) => `<!doctype html>
   #tv-box #tv-frame{position:absolute;left:0;top:0;width:1920px;height:1080px;flex:none;border:0;transform-origin:0 0;background:#000}
   #tv-cover{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#111827;color:#fff;font:600 22px system-ui,sans-serif}
   #tv-from{position:absolute;left:0;right:0;bottom:14%;text-align:center;color:#fff;font-size:13px;text-shadow:0 1px 3px #000;opacity:0;transition:opacity 1s;pointer-events:none}
-</style></head><body>
+  body.tv-mode{grid-template-columns:960px minmax(320px,1fr)} body.tv-mode #stage{background:#000}
+  #rt-screen{position:relative;width:960px;height:540px;flex:none;background:#000;overflow:hidden}
+  #rt-screen #app{position:absolute;left:0;top:0;width:960px;height:540px;flex:none}
+  #rt-safe{position:absolute;left:48px;top:27px;right:48px;bottom:27px;outline:1px dashed rgba(248,113,113,.9);pointer-events:none}
+  #rt-chip{position:absolute;left:50%;top:36px;transform:translateX(-50%);background:rgba(15,23,42,.88);color:#fff;padding:6px 14px;border-radius:999px;font-size:14px;pointer-events:none;opacity:0;transition:opacity .3s}
+  #rt-cover,#run-cover{position:absolute;inset:0;display:none;flex-direction:column;gap:12px;align-items:center;justify-content:center;background:#111827;color:#fff;font:600 20px system-ui,sans-serif;text-align:center;padding:24px;z-index:6}
+  #rt-cover small,#run-cover small{font-weight:400;font-size:13px;color:#cbd5e1;max-width:640px} #run-cover button{font:inherit;font-size:14px;padding:8px 14px}
+  #rtv{padding:8px 12px;border-bottom:1px solid #1e293b;background:#0b1224} #rtv small{color:#94a3b8} #rtv a{color:#93c5fd}
+  #rtv .remote{display:grid;grid-template-columns:repeat(3,52px);gap:4px} #rtv .remote button{height:38px;font:inherit}
+  #rtv .problems{color:#fca5a5;margin:4px 0;padding-left:18px}
+</style></head><body${opts.onTV ? ' class="tv-mode"' : ''}>
 <div id="stage">
-  <div id="bar"><b>${manifest.name.replace(/[<&]/g, '')}</b><small>SIMULATOR</small>${castOf(manifest) ? '<button id="tv-button" style="display:none;white-space:nowrap" title="Batiyao\'s TV button: shows while the app has something to show">Show on TV</button>' : ''}<button id="reload">Reload</button></div>
-  <iframe id="app" sandbox="allow-scripts allow-forms" src="/app/${manifest.entry || 'index.html'}"></iframe>
+  <div id="bar"><b>${manifest.name.replace(/[<&]/g, '')}</b><small>SIMULATOR${opts.onTV ? ' · ON A TV' : ''}</small>${castOf(manifest) && !opts.onTV ? '<button id="tv-button" style="display:none;white-space:nowrap" title="Batiyao\'s TV button: shows while the app has something to show">Show on TV</button>' : ''}<button id="reload">Reload</button></div>
+  ${opts.onTV
+    ? '<div id="rt-screen"><iframe id="app" sandbox="allow-scripts allow-forms" allow="gamepad *; autoplay; fullscreen *" src="about:blank" title="The app on a TV"></iframe><div id="rt-safe"></div><div id="rt-chip"></div><div id="rt-cover"></div></div>'
+    : `<iframe id="app" sandbox="allow-scripts allow-forms" src="/app/${manifest.entry || 'index.html'}"></iframe>`}
+  <div id="run-cover"></div>
+  <div id="ask-sheet" class="sheetlike"><div class="card">
+    <p><b id="ak-title"></b><br><small>Batiyao's own box (tv.askText). On a TV it shows a QR code and the person types on their phone, or picks a suggestion; here, type as if on the phone.</small></p>
+    <input id="ak-input" maxlength="200" style="width:100%;padding:8px;font:inherit;box-sizing:border-box">
+    <div class="row" style="margin-top:10px"><button id="ak-cancel">Cancel</button><button id="ak-ok" class="pay">Done</button></div>
+  </div></div>
   <div id="share-sheet" class="sheetlike"><div class="card">
     <p><b>Share from ${manifest.name.replace(/[<&]/g, '')}</b><br><small>The sheet Batiyao draws: the person picks Story or Post and may change the words</small></p>
     <img id="sh-img" alt="" style="max-width:100%;max-height:40vh;display:none;border:1px solid #e2e8f0;border-radius:8px">
@@ -227,18 +336,24 @@ const HOST_PAGE = (manifest) => `<!doctype html>
     <p><b id="s-title"></b><br><small>Made by @you · this is the sheet Batiyao draws</small></p>
     <dl><div><dt>You get</dt><dd id="s-statement"></dd></div><div><dt><b>Total</b></dt><dd><b id="s-amount"></b></dd></div></dl>
     <p class="note">${manifest.name.replace(/[<&]/g, '')} is made by you, not by Batiyao. In the simulator no BuckBuck moves.</p>
+    ${opts.onTV ? '<p class="note">On a TV this sheet opens on the person\'s phone (a notification), and the TV shows "Approve on your phone" for 2 minutes; with no phone signed in, NO_PHONE. Here it is drawn over the TV.</p>' : ''}
     <div class="row"><button id="s-cancel">Cancel</button><button id="s-pay" class="pay">Pay</button></div>
   </div></div>
 </div>
-<div>${castOf(manifest) ? TV_PANE(castOf(manifest)) : ''}<div id="admin"><b>Admin review (simulated)</b> <small>On Batiyao an admin approves or declines each of these; here everything you declare starts approved. Decline one to see how your app copes.</small><div id="admin-items"></div></div><div id="tools"><button id="clear-storage">Clear saved data</button><button id="clear-purchases">Clear purchases</button><button id="visibility">Send visibility: hidden, then visible</button><label><input type="checkbox" id="pick-unavailable"> Photos and videos: unavailable (a child without the guardian's switch)</label><br>
-<button id="nickname">Nickname in this app</button><button id="follow-link">Follow a link…</button><button id="clear-shared">Clear the shared store</button>
+<div>${tvOf(manifest) ? RTV_PANE(tvOf(manifest), !!opts.onTV, opts.tvProblems || [], opts.tier === 'b' ? 'b' : 'a') : ''}${castOf(manifest) && !opts.onTV ? TV_PANE(castOf(manifest)) : ''}<div id="admin"><b>Admin review (simulated)</b> <small>On Batiyao an admin approves or declines each of these; here everything you declare starts approved. Decline one to see how your app copes.</small><div id="admin-items"></div></div><div id="tools"><button id="clear-storage">Clear saved data</button><button id="clear-purchases">Clear purchases</button><button id="visibility">Send visibility: hidden, then visible</button><label><input type="checkbox" id="pick-unavailable"> Photos and videos: unavailable (a child without the guardian's switch)</label><br>
+<button id="nickname">Nickname in this app</button><button id="elsewhere" title="One device at a time: the person opens this app on another device">Open on another device</button><button id="follow-link">Follow a link…</button><button id="clear-shared">Clear the shared store</button>
 <label>Batiyao's AI: <select id="ai-mode"><option value="ready">ready</option><option value="needs_download">needs a download</option><option value="unavailable">unavailable</option></select></label>
 <label>Multiplayer: <select id="mp-mode"><option value="on">on</option><option value="off">off for this app</option><option value="ask_guardian">a child without the guardian's switch</option></select></label>
 <span id="who"></span></div><div id="log"></div></div>
 <script>
 const MANIFEST = ${JSON.stringify(manifest).replace(/</g, '\\u003c')};
 // "cast" (1.12.0): the app's TV page, or null when it has none.
-const CAST = ${JSON.stringify(castOf(manifest)).replace(/</g, '\\u003c')};
+const CAST = ${JSON.stringify(opts.onTV ? null : castOf(manifest)).replace(/</g, '\\u003c')};
+// "tv" (1.13.0): the manifest's TV block (null without one), whether this
+// page is the TV, and what the server's upload checks say about the block.
+const TVB = ${JSON.stringify(tvOf(manifest)).replace(/</g, '\\u003c')};
+const ON_TV = ${opts.onTV ? 'true' : 'false'};
+const TV_PROBLEMS = ${JSON.stringify(opts.tvProblems || []).replace(/</g, '\\u003c')};
 const frame = document.getElementById('app');
 const logEl = document.getElementById('log');
 const KEY = 'sim:' + MANIFEST.app_id;
@@ -280,7 +395,26 @@ const bgGranted = () => !!DECLARED['media.background'] && !CAPS_DECLINED.has('me
 const YT_HOSTS = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be', 'youtube-nocookie.com', 'www.youtube-nocookie.com'];
 const isYouTube = (o) => { const h = String(o).replace(/^https:\\/\\//, ''); return h !== o && !h.includes(':') && YT_HOSTS.includes(h.replace(/^\\*\\./, '')); };
 const youtubeOn = () => NET_OK.some(isYouTube);
-const features = () => ['pay', 'share', 'pickImage', 'pickVideo', 'db', 'nickname', 'network', 'files', 'shareMedia', 'audio'].concat(mpMode() === 'off' ? [] : ['multiplayer', 'invite', 'shareInvite'])
+// On a TV (1.13.0): what this TV has now, and what Batiyao on a TV lists —
+// no gallery, no sharing, no AI, no casting (the TV is the screen).
+const TV_TIER = QS.get('tier') === 'b' ? 'b' : 'a';
+const TV_SLOW = QS.get('slow') === '1';
+const TV_SCREEN = { width: 960, height: 540, dpr: 2, safe: { x: 48, y: 27 } };
+const padOn = () => { try { return Array.from(navigator.getGamepads ? navigator.getGamepads() : []).some((g) => g && g.connected); } catch (e) { return false; } };
+const tvInput = () => ['remote'].concat(padOn() ? ['gamepad'] : []);
+const tvFeatures = () => ['storage', 'purchases', 'pay', 'db', 'nickname', 'network', 'files', 'audio', 'tv']
+  .concat(mpMode() === 'off' ? [] : ['multiplayer', 'invite'])
+  .concat(netOn() ? ['net'] : [])
+  .concat(youtubeOn() ? ['youtube'] : [])
+  .concat(padOn() ? ['gamepad'] : []);
+const TV_LACKS = ['pickImage', 'pickVideo', 'share', 'ai.image.generate', 'ai.audio.generate', 'ai.ask', 'ai.cancel', 'cast.setAvailable', 'cast.send', 'cast.state'];
+// One device at a time (1.13.0): set once the person opened the app on
+// another device; every call but these then answers RUN_ENDED.
+let runEnded = null;
+const RUN_FREE = ['ready', 'getContext', 'close', 'tv.backResult'];
+let lastRemote = 0;
+const features = () => (ON_TV ? tvFeatures() : phoneFeatures());
+const phoneFeatures = () => ['pay', 'share', 'pickImage', 'pickVideo', 'db', 'nickname', 'network', 'files', 'shareMedia', 'audio'].concat(mpMode() === 'off' ? [] : ['multiplayer', 'invite', 'shareInvite'])
   .concat(aiMode() === 'unavailable' ? [] : Object.keys(DECLARED).filter((n) => n.startsWith('ai.') && !CAPS_DECLINED.has(n)))
   .concat(netOn() ? ['net'] : [])
   .concat(bgGranted() ? ['backgroundAudio'] : [])
@@ -323,11 +457,16 @@ function handle(m) {
   const storage = load(':storage', {});
   const purchases = load(':purchases', []);
   const bad = (code, message) => reply(m.id, null, { code, message });
+  if (runEnded && !RUN_FREE.includes(m.method)) {
+    return reply(m.id, null, { code: 'RUN_ENDED', message: 'This run has ended: the app was opened on ' + runEnded.device_name + '.', reason: runEnded.reason });
+  }
+  if (ON_TV && TV_LACKS.includes(m.method)) return bad('UNKNOWN_METHOD', 'A TV has no ' + m.method + '(): check supports() first.');
   switch (m.method) {
     case 'ready': return reply(m.id, {});
     case 'getContext': {
       const ctx = { app_user_id: PLAYER, platform: 'web', locale: navigator.language, theme: 'light', version: MANIFEST.version, test_mode: true, access: { type: MANIFEST.access.type, active: true }, features: features(), capabilities: aiCaps() };
       if (LINK) ctx.link = LINK;
+      if (ON_TV) Object.assign(ctx, { platform: 'tv', input: tvInput(), screen: TV_SCREEN, tier: TV_TIER, capabilities: {} });
       return reply(m.id, ctx);
     }
     case 'storage.get': if (!KEYRE.test(p.key)) return bad('INVALID_KEY', 'bad key'); return reply(m.id, { value: storage[p.key] ?? null });
@@ -346,7 +485,7 @@ function handle(m) {
     }
     case 'pay': {
       if (busy()) return bad('BUSY', 'Batiyao is already showing a sheet.');
-      if (navigator.userActivation && !navigator.userActivation.isActive) return bad('NEEDS_TAP', 'Call pay() from a tap or click.');
+      if (!tapped()) return bad('NEEDS_TAP', 'Call pay() from a tap or click' + (ON_TV ? ' (on a TV, a remote press).' : '.'));
       const pr = (MANIFEST.products || []).find((x) => x.id === p.product);
       if (!pr) return bad('NO_SUCH_PRODUCT', "This app doesn't sell that.");
       if (pr.kind === 'permanent' && purchases.some((x) => x.product === pr.id)) return reply(m.id, { status: 'failed', reason: 'already_owned' });
@@ -464,6 +603,23 @@ function handle(m) {
       if (aiRunning) { aiRunning.timers.forEach(clearTimeout); reply(aiRunning.id, { status: 'cancelled' }); aiRunning = null; }
       return reply(m.id, {});
     case 'close': reply(m.id, {}); log('the app asked to close', 'ev'); return;
+    // tv (1.13.0): the answer to a 'back' event (nothing goes back), and
+    // Batiyao's own text box, typed on the phone.
+    case 'tv.backResult': return tvBackResult(p);
+    case 'tv.askText': {
+      if (!ON_TV) return reply(m.id, { text: null });
+      if (typeof p.title !== 'string' || !p.title.trim() || p.title.length > 60) return bad('INVALID', 'title is text of 1 to 60 characters.');
+      if (p.kind != null && !['text', 'name', 'search', 'number'].includes(p.kind)) return bad('INVALID', 'kind is text, name, search or number.');
+      if (busy()) return bad('BUSY', 'Batiyao is already showing a sheet.');
+      if (!tapped()) return bad('NEEDS_TAP', 'Call tv.askText() from a remote press.');
+      asking = m.id;
+      document.getElementById('ak-title').textContent = p.title;
+      const inp = document.getElementById('ak-input');
+      inp.value = ''; inp.inputMode = p.kind === 'number' ? 'numeric' : p.kind === 'search' ? 'search' : 'text';
+      document.getElementById('ask-sheet').style.display = 'flex';
+      setTimeout(() => inp.focus(), 0);
+      return;
+    }
     // cast (1.12.0): the app says when there is something to show; only the
     // person, with Batiyao's button, connects a TV.
     case 'cast.setAvailable':
@@ -601,9 +757,11 @@ document.getElementById('pk-input').onchange = async (e) => {
 };
 document.getElementById('sh-cancel').onclick = () => endShare('cancel');
 // --- nicknames, the shared store, multiplayer (state is in the simulator's Node process) ---
-const busy = () => !!(paying || sharing || picking || nicking || inviting || bgAsking || watching);
+const busy = () => !!(paying || sharing || picking || nicking || inviting || bgAsking || watching || asking);
+let asking = null;
 let NET_OK = [];
-const tapped = () => !navigator.userActivation || navigator.userActivation.isActive;
+// On a TV a remote press is user activation, in the frame and in Batiyao (measured).
+const tapped = () => !navigator.userActivation || navigator.userActivation.isActive || (ON_TV && Date.now() - lastRemote < 5000);
 // The simulated admin review: one Approve / Decline per declared address
 // and AI capability. An address change reloads the app (it is the page's
 // CSP); a capability change applies to the next call.
@@ -1305,7 +1463,7 @@ const loadAdmin = () => api('admin.get').then((r) => r.result && renderAdmin(r.r
 loadAdmin();
 // Reload also picks up a manifest you edited (new addresses or capabilities).
 // An app reloaded is an app closed: casting stops with it.
-document.getElementById('reload').onclick = () => { castConnect(false, 'the app was reloaded'); castAvailable = false; castButton(); loadAdmin(); frame.src = frame.src; };
+document.getElementById('reload').onclick = () => { castConnect(false, 'the app was reloaded'); castAvailable = false; castButton(); loadAdmin(); restart(); };
 document.getElementById('clear-storage').onclick = () => { save(':storage', {}); log('saved data cleared', 'ev'); };
 document.getElementById('clear-purchases').onclick = () => { save(':purchases', []); log('purchases cleared', 'ev'); };
 document.getElementById('visibility').onclick = () => {
@@ -1313,6 +1471,201 @@ document.getElementById('visibility').onclick = () => {
   setTimeout(() => frame.contentWindow.postMessage({ batiyao: 1, event: 'visibility', data: { visible: true } }, '*'), 1500);
   log('visibility: hidden, then visible', 'ev');
 };
+// --- One device at a time (1.13.0): the person opens the app on another
+// device. The app hears 'closed', its calls answer RUN_ENDED, and Batiyao
+// closes it a moment later; "Play here instead" takes the run back.
+const runCover = document.getElementById('run-cover');
+function restart() {
+  runEnded = null;
+  runCover.style.display = 'none';
+  if (ON_TV) tvLaunch(); else frame.src = '/app/' + (MANIFEST.entry || 'index.html');
+}
+document.getElementById('elsewhere').onclick = () => {
+  if (runEnded) return;
+  const device_name = ON_TV ? 'Pixel 10 Pro XL' : 'Living room TV';
+  runEnded = { reason: 'opened_elsewhere', device_name };
+  event('closed', { reason: 'opened_elsewhere', device_name });
+  log('one device at a time: the person opened the app on ' + device_name + '. Calls now answer RUN_ENDED; Batiyao closes the app in 2 s', 'ev');
+  if (es) { const was = es; es = null; CONN = null; inMatch = false; matchCode = null; was.close(); }
+  setTimeout(() => {
+    if (!runEnded) return;
+    audioStop();
+    frame.src = 'about:blank';
+    tvLaunched = false;
+    runCover.textContent = '';
+    const t = document.createElement('div'); t.textContent = 'Opened on ' + device_name;
+    const sm = document.createElement('small'); sm.textContent = 'What Batiyao shows on this device after the person opened ' + MANIFEST.name + ' somewhere else. (On the other device Batiyao asked "Play here instead?" — RUNNING_ELSEWHERE is Batiyao\\'s own question; your app never sees it.)';
+    const b = document.createElement('button'); b.textContent = 'Play here instead'; b.onclick = () => { log('took the run back (take_over)', 'ev'); restart(); };
+    runCover.append(t, sm, b);
+    runCover.style.display = 'flex';
+  }, 2000);
+};
+// --- On a TV (1.13.0): the remote, Back and its rules, the controller.
+let tvLaunched = false, tvClosed = false, backSeq = 0, backsInRow = 0, backWait = null, backHold = null, chipTimer = null;
+const rtCover = document.getElementById('rt-cover');
+function chip(text, ms) {
+  const el = document.getElementById('rt-chip');
+  if (!el) return;
+  el.textContent = text; el.style.opacity = '1';
+  clearTimeout(chipTimer);
+  chipTimer = setTimeout(() => { el.style.opacity = '0'; }, ms);
+}
+function tvCover(title, small) {
+  rtCover.textContent = '';
+  const t = document.createElement('div'); t.textContent = title;
+  const sm = document.createElement('small'); sm.textContent = small;
+  rtCover.append(t, sm);
+  rtCover.style.display = 'flex';
+}
+function tvLaunch() {
+  tvClosed = false; backsInRow = 0; backWait = null; tvLaunched = false;
+  rtCover.style.display = 'none';
+  // What the server answers a TV's launch (409 DEVICE_UNSUPPORTED).
+  if ((TVB.tier || 'a') === 'a' && TV_TIER === 'b') {
+    frame.src = 'about:blank';
+    log('✗ launch DEVICE_UNSUPPORTED missing ["tier"]: the app\\'s "tv" "tier" is "a" and this TV is tier b', 'err');
+    return tvCover(MANIFEST.name + ' needs a newer TV', 'DEVICE_UNSUPPORTED, missing ["tier"]: your "tv" block says tier "a" (4 GB TVs). A tier-b TV (Chromecast with Google TV, 2 GB) doesn\\'t list or open it. Say "tier": "b" if it runs well on one.');
+  }
+  if ((MANIFEST.requires || []).includes('gamepad') && !padOn()) {
+    frame.src = 'about:blank';
+    log('✗ launch DEVICE_UNSUPPORTED missing ["gamepad"]: "requires" has "gamepad" and no controller is connected', 'err');
+    return tvCover('Needs a game controller', 'DEVICE_UNSUPPORTED, missing ["gamepad"]. Connect a controller to this computer, press one of its buttons, then Reload.');
+  }
+  tvLaunched = true;
+  frame.src = '/tvapp/' + (typeof TVB.entry === 'string' ? TVB.entry : (MANIFEST.entry || 'index.html'));
+  chip('Hold Back to leave', 3000);
+}
+function tvClose(why) {
+  if (tvClosed) return;
+  tvClosed = true; tvLaunched = false;
+  if (backWait) { clearTimeout(backWait.timer); backWait = null; }
+  log('Batiyao closes the app: ' + why, 'err');
+  audioStop();
+  frame.src = 'about:blank';
+  tvCover('Batiyao closes the app', why + '. On a TV it would go back to Batiyao\\'s home; here it opens again in 2 s.');
+  setTimeout(() => { if (tvClosed && !runEnded) tvLaunch(); }, 2000);
+}
+// A short Back: the third in a row closes; otherwise the app has 300 ms.
+function tvBack() {
+  if (!ON_TV || !tvLaunched || tvClosed) return;
+  if (busy()) return log('Back on a TV closes Batiyao\\'s sheet; here use its Cancel', 'ev');
+  backsInRow++;
+  if (backsInRow >= 3) return tvClose('the third Back in a row, with no other key between');
+  if (backWait) clearTimeout(backWait.timer);
+  const id = 'back-' + (++backSeq);
+  const t0 = performance.now();
+  backWait = { id, t0, timer: setTimeout(() => { if (backWait && backWait.id === id) { backWait = null; tvClose('the app didn\\'t answer Back within 300 ms (tv.backResult)'); } }, 300) };
+  event('back', { id });
+}
+function tvBackResult(p) {
+  if (!ON_TV) return;
+  if (!backWait || p.id !== backWait.id) return log('tv.backResult ' + JSON.stringify(p) + ' came too late, or for a Back Batiyao isn\\'t waiting on: ignored', 'err');
+  const ms = Math.round(performance.now() - backWait.t0);
+  clearTimeout(backWait.timer); backWait = null;
+  if (p.handled === true) log('the app used Back (answered in ' + ms + ' ms)', 'ev');
+  else tvClose('the app said it didn\\'t use Back');
+}
+// Back down and up (the button, this page's Backspace or Escape, or the
+// TV frame's): held for a second, Batiyao closes the app.
+function backDown() {
+  if (!ON_TV || !tvLaunched || backHold) return;
+  backHold = setTimeout(() => { backHold = 'held'; chip('Hold Back to leave', 1500); tvClose('Back was held for a second'); }, 1000);
+}
+function backUp() {
+  if (backHold === 'held') { backHold = null; return; }
+  if (!backHold) return;
+  clearTimeout(backHold); backHold = null;
+  tvBack();
+}
+// A remote key, as the website's TV test view sends it: the SDK replays it.
+function remoteKey(key, type) {
+  if (!ON_TV || !tvLaunched || tvClosed) return;
+  if (type === 'keydown') { backsInRow = 0; lastRemote = Date.now(); log('remote ' + key, 'ev'); }
+  frame.contentWindow.postMessage({ batiyao: 1, event: 'key', data: { key, type } }, '*');
+}
+if (ON_TV) {
+  const q = new URLSearchParams(location.search);
+  q.delete('device');
+  document.getElementById('rt-back-phone').href = '?' + q.toString();
+  for (const b of document.querySelectorAll('#rtv button[data-key]')) {
+    b.onclick = () => { remoteKey(b.dataset.key, 'keydown'); remoteKey(b.dataset.key, 'keyup'); };
+  }
+  const back = document.getElementById('rt-back');
+  back.onpointerdown = () => backDown();
+  back.onpointerup = () => backUp();
+  back.onpointerleave = () => { if (backHold && backHold !== 'held') backUp(); };
+  document.getElementById('rt-hold').onclick = () => { if (tvLaunched) { chip('Hold Back to leave', 1500); tvClose('Back was held for a second'); } };
+  const reopen = (name, value) => { const u = new URLSearchParams(location.search); if (value) u.set(name, value); else u.delete(name); location.search = u.toString(); };
+  document.getElementById('rt-tier').onchange = (e) => reopen('tier', e.target.value === 'b' ? 'b' : '');
+  const slow = document.getElementById('rt-slow');
+  slow.checked = TV_SLOW;
+  slow.onchange = () => reopen('slow', slow.checked ? '1' : '');
+  const safe = document.getElementById('rt-safe-on');
+  safe.onchange = () => { document.getElementById('rt-safe').style.display = safe.checked ? '' : 'none'; };
+  // This page's keys stand for the remote while the focus is here.
+  const HOST_KEYS = { ArrowUp: 'ArrowUp', ArrowDown: 'ArrowDown', ArrowLeft: 'ArrowLeft', ArrowRight: 'ArrowRight', Enter: 'Enter',
+    MediaPlayPause: 'MediaPlayPause', p: 'MediaPlayPause', P: 'MediaPlayPause', r: 'MediaRewind', R: 'MediaRewind', f: 'MediaFastForward', F: 'MediaFastForward' };
+  const typingHere = (t) => !!t && (t.isContentEditable || ['INPUT', 'SELECT', 'TEXTAREA'].includes(t.tagName));
+  document.addEventListener('keydown', (e) => {
+    if (typingHere(e.target) || busy()) return;
+    if (e.key === 'Backspace' || e.key === 'Escape') { e.preventDefault(); if (!e.repeat) backDown(); return; }
+    const k = HOST_KEYS[e.key];
+    if (!k) return;
+    e.preventDefault();
+    remoteKey(k, 'keydown');
+  });
+  document.addEventListener('keyup', (e) => {
+    if (typingHere(e.target)) return;
+    if (e.key === 'Backspace' || e.key === 'Escape') { e.preventDefault(); backUp(); return; }
+    const k = HOST_KEYS[e.key];
+    if (k) remoteKey(k, 'keyup');
+  });
+  // A game controller on this computer is the TV's (the Gamepad API).
+  const padLabel = () => {
+    const pads = Array.from(navigator.getGamepads ? navigator.getGamepads() : []).filter((g) => g && g.connected);
+    document.getElementById('rt-pad').textContent = pads.length ? 'Game controller: ' + pads[0].id : 'No game controller (connect one and press a button: the browser only shows it then)';
+  };
+  const padChange = (e) => {
+    padLabel();
+    log('game controller ' + (e.type === 'gamepadconnected' ? 'connected' : 'gone') + ': ' + (e.gamepad && e.gamepad.id), 'ev');
+    if (tvLaunched) event('input', { input: tvInput() });
+  };
+  window.addEventListener('gamepadconnected', padChange);
+  window.addEventListener('gamepaddisconnected', padChange);
+  padLabel();
+  // What the TV helper in the app's page says (batiyaoSim messages).
+  const warned = new Map();
+  window.addEventListener('message', (e) => {
+    if (e.source !== frame.contentWindow || !e.data || e.data.batiyaoSim !== 1) return;
+    const d = e.data;
+    if (d.hello) return frame.contentWindow.postMessage({ batiyaoSim: 1, slow: TV_SLOW ? (TV_TIER === 'b' ? 8 : 5) : 1 }, '*');
+    if (d.back === 'down') return backDown();
+    if (d.back === 'up') return backUp();
+    if (d.spatnav) {
+      const sig = d.spatnav + ' ' + d.key, now = Date.now();
+      if (now - (warned.get(sig) || 0) < 5000) return;
+      warned.set(sig, now);
+      return log(d.spatnav === 'moved'
+        ? '⚠ ' + d.key + ' moved focus from ' + d.from + ' to ' + d.to + ' and the app didn\\'t call preventDefault(): on a TV the WebView\\'s spatial navigation would move focus too. Call event.preventDefault() for the arrows you handle.'
+        : '⚠ ' + d.key + ' wasn\\'t preventDefault()ed and the page has ' + d.count + ' focusable element(s): on a TV the WebView\\'s spatial navigation would move focus between them by itself (it switches on at the first D-pad key). Call event.preventDefault() for the arrows you use.', 'err');
+    }
+    if (typeof d.key === 'string') { backsInRow = 0; lastRemote = Date.now(); }
+  });
+  if (TV_PROBLEMS.length) for (const pr of TV_PROBLEMS) log('upload would refuse: ' + pr, 'err');
+  if (TV_SLOW) log('JavaScript slowed down like a tier-' + TV_TIER + ' TV (approximate: animation-frame and timer callbacks take about ' + (TV_TIER === 'b' ? 8 : 5) + '× as long, at most 60 frames a second; the GPU and memory are not simulated)', 'ev');
+  tvLaunch();
+} else if (TVB) {
+  const q = new URLSearchParams(location.search);
+  q.set('device', 'tv');
+  document.getElementById('rt-go').href = '?' + q.toString();
+}
+function endAsk(text) {
+  document.getElementById('ask-sheet').style.display = 'none';
+  const id = asking; asking = null;
+  if (id) reply(id, { text });
+}
+document.getElementById('ak-ok').onclick = () => endAsk(document.getElementById('ak-input').value);
+document.getElementById('ak-cancel').onclick = () => endAsk(null);
 window.addEventListener('message', (e) => {
   if (e.source !== frame.contentWindow) return;
   const m = e.data;
@@ -1692,6 +2045,14 @@ function main(argv) {
   currentNet();
 
   const base = `http://localhost:${port}/app/`;
+  // The "tv" block as the server checks it at upload (and that its entry is there).
+  const tvProblems = (m) => {
+    const problems = [];
+    checkTV(m, problems);
+    const t = tvOf(m);
+    if (t && typeof t.entry === 'string' && validPath(t.entry) && !fs.existsSync(path.join(dir, t.entry))) problems.push(`the TV entry ${t.entry} isn't in the folder`);
+    return problems.map((p) => p.replace(/^manifest\.json: /, ''));
+  };
   const sim = createSimState();
   sim.declared = () => {
     let m = manifest;
@@ -1705,7 +2066,7 @@ function main(argv) {
   const netFetchOn = () => sim.declared().caps.includes('net.fetch') && !sim.declined.caps.has('net.fetch');
   // One file of the bundle, read from disk each time so a save in your
   // editor shows on Reload, with the sandbox's headers for that base.
-  const serveFile = (res, rel, from) => {
+  const serveFile = (res, rel, from, tv = false) => {
     const full = path.resolve(dir, rel);
     if (!full.startsWith(path.resolve(dir) + path.sep) || !fs.existsSync(full) || !fs.statSync(full).isFile()) {
       res.writeHead(404, { 'Content-Type': 'text/plain' });
@@ -1716,9 +2077,11 @@ function main(argv) {
     if (ext === 'html' || ext === 'htm') {
       const page = data.toString('utf8');
       const m = page.match(/^﻿?\s*<!doctype[^>]*>/i);
-      data = Buffer.from(m ? m[0] + GUARD + page.slice(m[0].length) : GUARD + page);
+      const guard = tv ? GUARD + TV_HELPER : GUARD;
+      data = Buffer.from(m ? m[0] + guard + page.slice(m[0].length) : guard + page);
     }
-    res.writeHead(200, { 'Content-Type': TYPES[ext] || 'application/octet-stream', ...fileHeaders(from, approvedNet()) });
+    // A TV launch's files may use a game controller (the server's header for TV tokens).
+    res.writeHead(200, { 'Content-Type': TYPES[ext] || 'application/octet-stream', ...fileHeaders(from, approvedNet()), ...(tv ? { 'Permissions-Policy': 'gamepad=*' } : {}) });
     return res.end(data);
   };
   const server = http.createServer((req, res) => {
@@ -1728,11 +2091,18 @@ function main(argv) {
     if (url.pathname === '/sim/mp/events') return simEvents(sim, url, req, res);
     if (url.pathname === '/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-      // "cast" is read again, so a TV page added to the manifest shows on a reload of this page.
-      let cast = castOf(manifest);
-      try { cast = castOf(JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'))); } catch (e) { /* the last good one */ }
-      return res.end(HOST_PAGE({ ...manifest, cast }));
+      // "cast" and "tv" are read again, so a TV page or block added to the
+      // manifest shows on a reload of this page.
+      let now = manifest;
+      try { now = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')); } catch (e) { /* the last good one */ }
+      const tv = tvOf(now);
+      const onTV = !!tv && url.searchParams.get('device') === 'tv';
+      return res.end(HOST_PAGE({ ...manifest, cast: castOf(now), tv: tv || undefined, requires: now.requires, orientation: now.orientation },
+        { onTV, tier: url.searchParams.get('tier'), tvProblems: tv || now.tv !== undefined ? tvProblems(now) : [] }));
     }
+    // A TV run (SDK 1.13.0): the whole bundle, as a TV launch serves it
+    // (https://miniapps.batiyao.com/l/<token>/), with the TV helper in each page.
+    if (url.pathname.startsWith('/tvapp/')) return serveFile(res, decodeURIComponent(url.pathname.slice(7)), `http://localhost:${port}/tvapp/`, true);
     if (url.pathname.startsWith('/app/')) return serveFile(res, decodeURIComponent(url.pathname.slice(5)), base);
     // The TV page (SDK 1.12.0), as Batiyao serves it to a TV
     // (https://miniapps.batiyao.com/c/<token>/): the root redirects to the
@@ -1763,4 +2133,4 @@ if (require.main === module) {
   if (typeof r === 'number') process.exit(r);
 }
 
-module.exports = { main, createSimState, simOp, mpOp, sweepMatches, fileHeaders, slugOf, castOf };
+module.exports = { main, createSimState, simOp, mpOp, sweepMatches, fileHeaders, slugOf, castOf, TV_HELPER };

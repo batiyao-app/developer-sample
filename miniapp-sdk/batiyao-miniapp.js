@@ -85,12 +85,32 @@
  *   website, an older Batiyao) setAvailable does nothing, send rejects
  *   NOT_CASTING and state() is 'disconnected'. The TV page uses
  *   batiyao-cast.js. Check supports('cast').
+ * 1.13.0 (2026-10-27): on a TV, and one device at a time. Your app can run
+ *   on Batiyao on a Google TV itself, played with the remote or a game
+ *   controller, when your manifest has a "tv" block (that is the opt-in).
+ *   getContext() there says platform 'tv', input (['remote'] or ['remote',
+ *   'gamepad'] — what this TV has now), screen ({ width: 960, height: 540,
+ *   dpr: 2, safe: { x: 48, y: 27 } }) and tier ('a' or 'b'). Back never
+ *   reaches your page as a key: Batiyao sends the 'back' event ({ id }) and
+ *   your app answers tv.backResult(id, handled) within 300 ms — not
+ *   handled, or no answer, and Batiyao closes the app (an app that never
+ *   listens for 'back' is answered "not handled" by the SDK at once).
+ *   'input' ({ input }) says a controller connected or went away.
+ *   tv.askText({ title, kind }) is Batiyao's own text box, typed on the
+ *   person's phone; resolves the text or null. Everywhere, 'closed'
+ *   ({ reason, device_name }) says Batiyao ended this run — reason
+ *   'opened_elsewhere' when the person opened your app on another device
+ *   (one device at a time per person and app). Off a TV, tv.* are no-ops:
+ *   backResult resolves {}, askText null. Check supports('tv').
+ *   The website's TV test view sends 'key' ({ key, type }) for its
+ *   on-screen remote, which the SDK replays as a KeyboardEvent; a real TV
+ *   delivers real keydown events and never sends it.
  */
 (function (global) {
   'use strict';
 
   var PROTOCOL = 1;
-  var VERSION = '1.12.0';
+  var VERSION = '1.13.0';
   var pending = Object.create(null);
   var listeners = Object.create(null);
   var counter = 0;
@@ -155,6 +175,29 @@
       }
       return;
     }
+    if (data.event === 'key') {
+      testViewKey(data.data);
+      return;
+    }
+    if (data.event === 'back' && !(listeners.back && listeners.back.length)) {
+      // Nobody listens for Back: it isn't handled, and Batiyao needn't wait.
+      var bid = data.data && data.data.id;
+      if (typeof bid === 'string') post('tv.backResult', { id: bid, handled: false });
+      return;
+    }
+    if (data.event === 'input' && data.data && Array.isArray(data.data.input) && contextPromise) {
+      // A controller came or went: supports('gamepad') follows it.
+      var now = data.data.input;
+      contextPromise.then(function (ctx) {
+        if (!ctx) return;
+        ctx.input = now.slice();
+        if (Array.isArray(ctx.features)) {
+          var at = ctx.features.indexOf('gamepad');
+          if (now.indexOf('gamepad') >= 0 && at < 0) ctx.features.push('gamepad');
+          if (now.indexOf('gamepad') < 0 && at >= 0) ctx.features.splice(at, 1);
+        }
+      }, function () {});
+    }
     if (typeof data.event === 'string') {
       var fns = listeners[data.event] || [];
       for (var i = 0; i < fns.length; i++) {
@@ -178,7 +221,8 @@
   // Method names that belong to one listed feature.
   var FEATURE_OF = { 'net.fetch': 'net', 'net.cancel': 'net', 'share.video': 'shareMedia', 'share.audio': 'shareMedia', getNickname: 'nickname', 'multiplayer.invite': 'invite', 'ai.image.generate': 'ai.image', 'ai.audio.generate': 'ai.audio', 'ai.ask': 'ai.assistant',
     'audio.play': 'audio', 'audio.pause': 'audio', 'audio.resume': 'audio', 'audio.stop': 'audio', 'audio.seek': 'audio', 'audio.next': 'audio', 'audio.previous': 'audio', 'audio.state': 'audio',
-    'video.play': 'youtube', 'cast.setAvailable': 'cast', 'cast.send': 'cast', 'cast.state': 'cast' };
+    'video.play': 'youtube', 'cast.setAvailable': 'cast', 'cast.send': 'cast', 'cast.state': 'cast',
+    'tv.backResult': 'tv', 'tv.askText': 'tv' };
   var AI_CAPABILITIES = ['ai.image', 'ai.audio', 'ai.assistant'];
   var IMAGE_QUALITY = ['fast', 'balanced', 'best'];
   var AUDIO_SECONDS = { music: [8, 15, 30], sound: [3, 6, 12] };
@@ -443,6 +487,66 @@
     return true;
   }
 
+  // A message Batiyao needn't answer (multiplayer.send, tv.backResult): sent
+  // at once, nothing waited for.
+  function post(method, params) {
+    if (!isFramed) return false;
+    counter += 1;
+    global.parent.postMessage({ batiyao: PROTOCOL, id: 's' + counter + '-' + Date.now().toString(36), method: method, params: params }, '*');
+    return true;
+  }
+
+  // tv (1.13.0): is this Batiyao on a TV? A host that can't say isn't.
+  function onTV() {
+    return context().then(function (ctx) {
+      return !!(ctx && ctx.platform === 'tv' && Array.isArray(ctx.features) && ctx.features.indexOf('tv') >= 0);
+    }, function () {
+      return false;
+    });
+  }
+
+  var ASK_KINDS = ['text', 'name', 'search', 'number'];
+
+  // The website's TV test view (1.13.0) has an on-screen remote: it sends
+  // 'key' { key, type } and the SDK replays it as the keydown / keyup a TV's
+  // remote makes (key as on the TV, keyCode as the fallback, code empty), at
+  // the focused element so it bubbles to document and window. Only in a test
+  // run on platform 'tv' — a real TV delivers real key events itself and
+  // never sends 'key' — and only for the remote's own keys.
+  var REMOTE_KEYS = { ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Enter: 13,
+    MediaPlayPause: 179, MediaStop: 178, MediaTrackNext: 176, MediaTrackPrevious: 177, MediaRewind: 227, MediaFastForward: 228 };
+  var keyQueue = Promise.resolve();
+
+  function testViewKey(d) {
+    if (!d || typeof d.key !== 'string' || !Object.prototype.hasOwnProperty.call(REMOTE_KEYS, d.key)) return;
+    if (d.type !== 'keydown' && d.type !== 'keyup') return;
+    keyQueue = keyQueue.then(function () {
+      return context().then(function (ctx) {
+        if (ctx && ctx.platform === 'tv' && ctx.test_mode === true) replayKey(d.type, d.key);
+      }, function () {});
+    });
+  }
+
+  function replayKey(type, key) {
+    var doc = global.document;
+    if (!doc || typeof global.KeyboardEvent !== 'function') return;
+    var kc = REMOTE_KEYS[key];
+    var ev;
+    try {
+      ev = new global.KeyboardEvent(type, { key: key, code: '', keyCode: kc, which: kc, bubbles: true, cancelable: true });
+    } catch (e) {
+      return;
+    }
+    try {
+      if (ev.keyCode !== kc) {
+        Object.defineProperty(ev, 'keyCode', { get: function () { return kc; } });
+        Object.defineProperty(ev, 'which', { get: function () { return kc; } });
+      }
+    } catch (e) { /* keyCode stays 0 here; key is right */ }
+    var target = doc.activeElement && doc.activeElement !== doc.body ? doc.activeElement : (doc.body || doc.documentElement);
+    try { (target || global).dispatchEvent(ev); } catch (e) { /* the app's own error */ }
+  }
+
   var CODE_RE = /^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$/;
   var MP_EVENTS = ['joined', 'left', 'message', 'host', 'closed'];
 
@@ -462,7 +566,11 @@
 
     /**
      * Who and where: { app_user_id, platform, locale, theme, version,
-     * test_mode, access, features, link? }. features lists the optional methods this
+     * test_mode, access, features, link? } — and on a TV (platform 'tv',
+     * 1.13.0) input (['remote'], plus 'gamepad' while a controller is
+     * connected), screen ({ width: 960, height: 540, dpr: 2, safe: { x: 48,
+     * y: 27 } }, in CSS pixels) and tier ('a' or 'b'). Read input from here,
+     * never from 'ontouchstart' (a TV's WebView claims touch it hasn't got). features lists the optional methods this
      * Batiyao has (e.g. 'pickImage', 'invite', 'network'); an older Batiyao leaves it out.
      * link is { join: 'ABC234' } when the person opened your app from an
      * invite link (multiplayer.invite()); join the match from a tap. app_user_id is the same for this person every
@@ -1110,9 +1218,7 @@
           if (typeof options.to !== 'string') return Promise.reject(makeError('INVALID', 'to is a player id.'));
           params.to = options.to;
         }
-        if (!isFramed) return Promise.reject(makeError('NO_HOST', 'This page is not running inside Batiyao (or the simulator).'));
-        counter += 1;
-        global.parent.postMessage({ batiyao: PROTOCOL, id: 's' + counter + '-' + Date.now().toString(36), method: 'mp.send', params: params }, '*');
+        if (!post('mp.send', params)) return Promise.reject(makeError('NO_HOST', 'This page is not running inside Batiyao (or the simulator).'));
         return Promise.resolve({});
       },
       /**
@@ -1194,6 +1300,55 @@
       }
     },
 
+    /**
+     * Batiyao on a TV (1.13.0): your app runs on the TV itself, played with
+     * the remote (arrows, OK = Enter, the Media keys, as ordinary keydown
+     * events) or a game controller (the Gamepad API). Opt in with a "tv"
+     * block in manifest.json. Off a TV these do nothing. Check supports('tv').
+     *
+     * Back is not a key your page ever sees. Batiyao sends the 'back' event
+     * ({ id }); answer with backResult(id, true) if your app used it (closed
+     * its own menu, paused), or false if not — within 300 ms. Not handled, or
+     * no answer in time, and Batiyao closes the app. Batiyao also closes it
+     * when Back is held for a second, and on the third Back in a row with no
+     * other key between, whatever your app answers. Never make Back a toggle
+     * (pause, unpause): a pause menu is fine, leaving it with Back is fine.
+     */
+    tv: {
+      /** Answer a 'back' event. Resolves {} at once (nothing to wait for). */
+      backResult: function (id, handled) {
+        if (typeof id !== 'string' || !id) return Promise.reject(makeError('INVALID', 'backResult() takes the id of the \'back\' event.'));
+        if (typeof handled !== 'boolean') return Promise.reject(makeError('INVALID', 'backResult() takes handled: true or false.'));
+        // On a TV the 300 ms are short: no getContext() round trip first. A
+        // Batiyao that never sent 'back' ignores the answer.
+        post('tv.backResult', { id: id, handled: handled });
+        return Promise.resolve({});
+      },
+      /**
+       * Words from the person, on a TV, where nobody types with a remote:
+       * Batiyao's own box, typed on the person's phone (a QR code on the TV)
+       * or chosen from suggestions. { title (1-60 characters: what to type,
+       * e.g. 'Name your team'), kind: 'text' | 'name' | 'search' | 'number' }
+       * (the phone's keyboard; 'text' when left out). Call it from a remote
+       * press. Resolves the text, or null when the person closed the box —
+       * and null at once off a TV, where your own text box works.
+       */
+      askText: function (options) {
+        var o = options || {};
+        var err = checkText('title', o.title, 1, 60);
+        if (!err && o.kind != null && ASK_KINDS.indexOf(o.kind) < 0) err = makeError('INVALID', 'kind is text, name, search or number.');
+        if (err) return Promise.reject(err);
+        var params = { title: o.title, kind: o.kind == null ? 'text' : o.kind };
+        return onTV().then(function (tv) {
+          if (!tv) return null;
+          return send('tv.askText', params, 0).then(function (r) {
+            if (typeof r === 'string') return r;
+            return r && typeof r.text === 'string' ? r.text : null;
+          });
+        });
+      }
+    },
+
     /** Close your app. */
     close: function () {
       return send('close', {}, 10000);
@@ -1208,6 +1363,13 @@
      * YouTube video Batiyao is showing played, paused or ended),
      * 'cast.state' ({ state }: a TV connected or went away) and
      * 'cast.message' (what your TV page sent).
+     * 1.13.0: 'closed' ({ reason, device_name? }: Batiyao ended this run —
+     * 'opened_elsewhere' when the person opened your app on another device,
+     * device_name saying which, e.g. 'Living room TV'; also 'closed', 'gone',
+     * 'signed_out'. Batiyao closes your app next, and calls after it answer
+     * RUN_ENDED, so save as you go rather than here). On a TV: 'back'
+     * ({ id }: answer with tv.backResult) and 'input' ({ input }: a
+     * controller connected or went away).
      * Multiplayer events arrive as 'mp.joined' etc.; multiplayer.on() is the
      * same thing without the prefix.
      */
