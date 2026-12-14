@@ -16,7 +16,7 @@ to <https://developer.batiyao.com/suppliers>. No dependencies; Node 18+.
    Verifier key into `VERIFIER_KEY` and restart.
 4. Once an admin approves it, people can add it, set an allowance and use it.
 
-What it shows: the Agent Card with the x402 extension, `message/send` and
+What it shows: the Agent Card (with its name and `iconUrl`, both required) with the x402 extension, `message/send` and
 `tasks/get`, asking for payment (`payment-required`), then verify → work →
 settle → `completed` with the receipt, and `payment-failed` with the
 extension's error codes. Each request costs `PRICE_MILLIS` (default 10, i.e.

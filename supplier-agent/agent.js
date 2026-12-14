@@ -9,6 +9,7 @@
 'use strict';
 
 const http = require('http');
+const ICON = require('fs').readFileSync(require('path').join(__dirname, 'icon.png')); // the card's iconUrl
 
 const PORT = Number(process.env.PORT || 8080);
 const PUBLIC_URL = (process.env.PUBLIC_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
@@ -38,6 +39,7 @@ const SKILLS = {
 function card() {
   return {
     name: 'Sample Supplier',
+    iconUrl: `${PUBLIC_URL}/icon.png`,
     description: `Batiyao's sample x402 supplier: counts words or reverses text. ${(Number(PRICE_MILLIS) / 1000).toFixed(3)} BuckBuck per request.`,
     url: `${PUBLIC_URL}/a2a`,
     version: '1.0.0',
@@ -171,6 +173,10 @@ const server = http.createServer(async (req, res) => {
   const path = req.url.split('?')[0];
   if (req.method === 'GET' && path === '/.well-known/agent-card.json') return send(res, 200, card());
   if (req.method === 'GET' && path === '/health') return send(res, 200, { ok: true });
+  if (req.method === 'GET' && path === '/icon.png') {
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=86400' });
+    return res.end(ICON);
+  }
   if (req.method !== 'POST' || path !== '/a2a') return send(res, 404, { error: 'Not found' });
   let raw = '';
   for await (const chunk of req) {
