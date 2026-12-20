@@ -382,7 +382,7 @@ const aiMode = () => document.getElementById('ai-mode').value;
 const DECLARED = MANIFEST.capabilities || {};
 // Capabilities the simulated admin declined: unavailable, as on Batiyao.
 const CAPS_DECLINED = new Set();
-const CAP_NOT_AI = ['net.fetch', 'media.background'];
+const CAP_NOT_AI = ['net.fetch', 'media.background', 'web.session'];
 const capState = (n) => (CAPS_DECLINED.has(n) ? 'unavailable' : CAP_NOT_AI.includes(n) ? 'ready' : aiMode());
 // net.fetch (1.8.0): declared, and not declined in the simulated admin review.
 const netOn = () => !!DECLARED['net.fetch'] && !CAPS_DECLINED.has('net.fetch');
@@ -391,6 +391,21 @@ const aiCaps = () => Object.fromEntries(Object.entries(DECLARED).map(([n, c]) =>
 // admin review. The person's own "Keep playing" is asked for separately,
 // the first time the app plays with background: true.
 const bgGranted = () => !!DECLARED['media.background'] && !CAPS_DECLINED.has('media.background');
+// web.session (1.14.0): declared, and not declined in the simulated admin
+// review. The simulator can't hold a real sign-in: signing in is a yes/no
+// question, and a session request goes out like any net.fetch, after the
+// same checks the phone makes (signed in, the site, read-only unless the
+// method and path are listed in "write").
+const webOn = () => !!DECLARED['web.session'] && !CAPS_DECLINED.has('web.session');
+const WEB_SITES = (MANIFEST.web_session && MANIFEST.web_session.sites) || [];
+const webSignedIn = new Set();
+const webOriginOf = (u) => { try { const x = new URL(u); return x.protocol === 'https:' ? x.origin.toLowerCase() : ''; } catch (e) { return ''; } };
+const webSite = (origin) => WEB_SITES.find((x) => webOriginOf(x.origin) === webOriginOf(origin));
+const webWriteOk = (site, method, path) => {
+  if (method === 'GET' || method === 'HEAD') return true;
+  return (site.write || []).some((w) => w.method === method && (w.path.endsWith('/*')
+    ? (path === w.path.slice(0, -2) || path.startsWith(w.path.slice(0, -1))) : path === w.path));
+};
 // YouTube (1.10.0): an approved address that is YouTube turns video.play on.
 const YT_HOSTS = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be', 'youtube-nocookie.com', 'www.youtube-nocookie.com'];
 const isYouTube = (o) => { const h = String(o).replace(/^https:\\/\\//, ''); return h !== o && !h.includes(':') && YT_HOSTS.includes(h.replace(/^\\*\\./, '')); };
@@ -418,6 +433,7 @@ const phoneFeatures = () => ['pay', 'share', 'pickImage', 'pickVideo', 'db', 'ni
   .concat(aiMode() === 'unavailable' ? [] : Object.keys(DECLARED).filter((n) => n.startsWith('ai.') && !CAPS_DECLINED.has(n)))
   .concat(netOn() ? ['net'] : [])
   .concat(bgGranted() ? ['backgroundAudio'] : [])
+  .concat(webOn() ? ['webSession'] : [])
   .concat(youtubeOn() ? ['youtube'] : [])
   // A phone that casts, with the TV page approved with the version.
   .concat(CAST ? ['cast'] : []);
@@ -769,7 +785,7 @@ function renderAdmin(state) {
   const box = document.getElementById('admin-items');
   box.textContent = '';
   const items = state.network.map((x) => ({ kind: 'network', label: 'Network ' + x.name, ...x }))
-    .concat(state.caps.map((x) => ({ kind: 'caps', label: (x.name === 'net.fetch' ? 'Downloads ' : x.name === 'media.background' ? 'Background playing ' : 'AI ') + x.name, ...x })));
+    .concat(state.caps.map((x) => ({ kind: 'caps', label: (x.name === 'net.fetch' ? 'Downloads ' : x.name === 'media.background' ? 'Background playing ' : x.name === 'web.session' ? 'Signed-in sites ' : 'AI ') + x.name, ...x })));
   // The addresses the player may read a track from, as the frame's CSP has them.
   NET_OK = state.network.filter((x) => x.approved).map((x) => x.name);
   if (!items.length) { box.textContent = 'Nothing declared that needs an admin (network, capabilities).'; return; }
@@ -1154,6 +1170,14 @@ const blobToBase64 = (blob) => new Promise((resolve) => { const fr = new FileRea
 const NET = {
   'net.fetch': async (m, p) => {
     if (!netOn()) return reply(m.id, null, { code: 'UNKNOWN_METHOD', message: 'net.fetch isn’t declared, or the simulated admin declined it.' });
+    if (p.session) {
+      if (!webOn()) return reply(m.id, null, { code: 'UNKNOWN_METHOD', message: 'web.session isn’t declared, or the simulated admin declined it.' });
+      const site = webSite(p.url);
+      if (!site) return reply(m.id, null, { code: 'WEB_NOT_ALLOWED', message: 'That address isn’t one of your "web_session" sites.' });
+      if (!webSignedIn.has(webOriginOf(site.origin))) return reply(m.id, null, { code: 'WEB_SIGNED_OUT', message: 'The person isn’t signed in to ' + site.origin + ': call web.signIn() from a tap.' });
+      if (!webWriteOk(site, p.method || 'GET', new URL(p.url).pathname)) return reply(m.id, null, { code: 'WEB_WRITE_NOT_ALLOWED', message: (p.method || 'GET') + ' ' + new URL(p.url).pathname + ' isn’t in "write" for ' + site.origin + '.' });
+      log('net.fetch with the session: on a phone Batiyao adds the person’s sign-in for ' + site.origin + '; the simulator has none to add', 'ev');
+    }
     if (netRunning.size >= 4) return reply(m.id, null, { code: 'NET_BUSY', message: 'At most 4 net.fetch requests at once.' });
     const now = Date.now();
     netTimes = netTimes.filter((t) => now - t < 60000);
@@ -1279,8 +1303,35 @@ const VIDEO = {
     document.getElementById('video-sheet').style.display = 'flex';
   },
 };
+// Signing in to the app's sites (1.14.0), simulated: a yes/no question.
+const WEB = {
+  'web.signIn': async (m, p) => {
+    if (!webOn()) return reply(m.id, null, { code: 'UNKNOWN_METHOD', message: 'web.session isn’t declared, or the simulated admin declined it.' });
+    const site = webSite(p.site);
+    if (!site) return reply(m.id, null, { code: 'NOT_DECLARED', message: 'That site isn’t in "web_session.sites".' });
+    const yes = window.confirm('Simulated: sign in to ' + site.origin + ' in Batiyao’s browser? On a phone Batiyao first asks, then opens ' + site.sign_in_url + ', and checks for the cookie "' + site.cookie + '" when the person taps Done.');
+    const o = webOriginOf(site.origin);
+    if (yes) webSignedIn.add(o);
+    event('session', { site: site.origin, signedIn: webSignedIn.has(o) });
+    reply(m.id, { signedIn: webSignedIn.has(o) });
+  },
+  'web.signOut': async (m, p) => {
+    if (!webOn()) return reply(m.id, null, { code: 'UNKNOWN_METHOD', message: 'web.session isn’t declared, or the simulated admin declined it.' });
+    const site = webSite(p.site);
+    if (!site) return reply(m.id, null, { code: 'NOT_DECLARED', message: 'That site isn’t in "web_session.sites".' });
+    if (webSignedIn.delete(webOriginOf(site.origin))) event('session', { site: site.origin, signedIn: false });
+    reply(m.id, {});
+  },
+  'web.state': async (m, p) => {
+    if (!webOn()) return reply(m.id, null, { code: 'UNKNOWN_METHOD', message: 'web.session isn’t declared, or the simulated admin declined it.' });
+    const site = webSite(p.site);
+    if (!site) return reply(m.id, null, { code: 'NOT_DECLARED', message: 'That site isn’t in "web_session.sites".' });
+    reply(m.id, { signedIn: webSignedIn.has(webOriginOf(site.origin)) });
+  },
+};
 const FILES = {
   ...NET,
+  ...WEB,
   ...VIDEO,
   ...AUDIO,
   'files.save': async (m, p) => {

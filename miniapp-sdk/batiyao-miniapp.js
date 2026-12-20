@@ -105,12 +105,21 @@
  *   The website's TV test view sends 'key' ({ key, type }) for its
  *   on-screen remote, which the SDK replays as a KeyboardEvent; a real TV
  *   delivers real keydown events and never sends it.
+ * 1.14.0 (2026-12-20): signed-in sites. web.signIn({ site }) (from a tap)
+ *   lets the person sign in to one of your "web_session" sites in a browser
+ *   Batiyao controls on the phone; resolves { signedIn }. Then
+ *   net.fetch(url, { session: true }) carries that sign-in to that site
+ *   only: GET and HEAD, plus the methods and paths you listed in "write".
+ *   web.signOut({ site }), web.state({ site }) -> { signedIn }, and the
+ *   'session' event ({ site, signedIn }). Your code never sees a cookie.
+ *   Phone apps only, known adults only, never Google or YouTube. Check
+ *   supports('webSession').
  */
 (function (global) {
   'use strict';
 
   var PROTOCOL = 1;
-  var VERSION = '1.13.0';
+  var VERSION = '1.14.0';
   var pending = Object.create(null);
   var listeners = Object.create(null);
   var counter = 0;
@@ -365,7 +374,20 @@
       if (!isWhole(o.timeout_ms) || o.timeout_ms < 1000 || o.timeout_ms > 600000) throw makeError('INVALID', 'timeout_ms is 1000 to 600000.');
       params.timeout_ms = o.timeout_ms;
     }
+    if (o.session != null) {
+      if (typeof o.session !== 'boolean') throw makeError('INVALID', 'session is true or false.');
+      if (o.session) params.session = true;
+    }
     return params;
+  }
+
+  // web (1.14.0): a site is the origin of one of your "web_session" sites.
+  function checkWebSite(options) {
+    var site = options && options.site;
+    if (typeof site !== 'string' || site.length > 300 || !/^https:\/\/[^\s/?#]+\/?$/i.test(site)) {
+      throw makeError('INVALID', 'Name the site as its origin, e.g. { site: \'https://news.example.com\' }.');
+    }
+    return { site: site.replace(/\/$/, '') };
   }
 
   // audio (1.9.0): what Batiyao's player accepts, checked here first.
@@ -1145,6 +1167,33 @@
      * (removed, private, or its owner doesn't allow embedding) or Batiyao is
      * on a call.
      */
+    /**
+     * Signed-in sites (1.14.0), phone apps only: the person signs in to one
+     * of your "web_session" sites in Batiyao's own browser, and
+     * net.fetch(url, { session: true }) carries that sign-in to that site.
+     * Check supports('webSession').
+     */
+    web: {
+      /** From a tap. Batiyao asks first, then shows the site's sign-in page. Resolves { signedIn }. */
+      signIn: function (options) {
+        var params;
+        try { params = checkWebSite(options); } catch (e) { return Promise.reject(e); }
+        return withFeature('webSession', 'web.signIn', function () { return send('web.signIn', params, 0); });
+      },
+      /** Forget the sign-in for that site on this phone. Resolves {}. */
+      signOut: function (options) {
+        var params;
+        try { params = checkWebSite(options); } catch (e) { return Promise.reject(e); }
+        return withFeature('webSession', 'web.signOut', function () { return send('web.signOut', params, 20000); });
+      },
+      /** Resolves { signedIn }: a hint; only the site's answer proves it. */
+      state: function (options) {
+        var params;
+        try { params = checkWebSite(options); } catch (e) { return Promise.reject(e); }
+        return withFeature('webSession', 'web.state', function () { return send('web.state', params, 20000); });
+      }
+    },
+
     video: {
       /**
        * play({ youtube: 'dQw4w9WgXcQ' | 'https://youtu.be/…', start, end }):

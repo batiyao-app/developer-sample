@@ -111,7 +111,7 @@ const code = (p) => p.then(() => 'resolved', (e) => e.code);
 
 test('pickImage and pickVideo check their options before asking Batiyao', async () => {
   const { Batiyao, sent } = sdkWith(() => ({ result: { status: 'cancelled' } }));
-  assert.strictEqual(Batiyao.version, '1.13.0');
+  assert.strictEqual(Batiyao.version, '1.14.0');
   for (const bad of [10, 5000, 1.5, '512']) assert.strictEqual(await code(Batiyao.pickImage({ max_size: bad })), 'INVALID');
   for (const bad of [0, 601, 'x', Infinity]) assert.strictEqual(await code(Batiyao.pickVideo({ max_seconds: bad })), 'INVALID');
   assert.strictEqual(sent.length, 0);
@@ -1318,4 +1318,44 @@ test('the simulator runs a "tv" app on a simulated TV', async () => {
   } finally {
     plain.close();
   }
+});
+
+// --- 1.14.0: signed-in sites ---
+test('web_session: the sites must be your addresses, read-only unless listed, never Google or YouTube', () => {
+  const files = readFolder(WINGBEAT);
+  const m = JSON.parse(files.find((f) => f.path === 'manifest.json').data);
+  const check = (extra) => checkBundle(withFile(files, 'manifest.json', JSON.stringify({ ...m, ...extra }))).problems;
+  const net = [{ url: 'https://news.example.com', purpose: 'Reads the articles you subscribe to.' }];
+  const caps = { 'web.session': { purpose: 'Shows your subscribed articles.' } };
+  const site = { origin: 'https://news.example.com', sign_in_url: 'https://news.example.com/login', cookie: 'sid' };
+  assert.deepStrictEqual(check({ network: net, capabilities: caps, web_session: { sites: [{ ...site, write: [{ method: 'POST', path: '/api/saved/*' }] }] } }), []);
+  const has = (extra, text) => assert.ok(check(extra).some((p) => p.includes(text)), JSON.stringify(extra));
+  has({ network: net, capabilities: caps }, 'must list the sites');
+  has({ network: net, web_session: { sites: [site] } }, 'needs "web.session"');
+  has({ network: net, capabilities: caps, requires: ['web.session'], web_session: { sites: [site] } }, 'can\'t have "web.session"');
+  has({ network: net, capabilities: caps, web_session: { sites: [{ ...site, origin: 'https://other.example.com', sign_in_url: 'https://other.example.com/' }] } }, 'must be one of your "network"');
+  has({ network: net, capabilities: caps, web_session: { sites: [{ ...site, sign_in_url: 'https://evil.example.com/login' }] } }, '"sign_in_url"');
+  has({ network: net, capabilities: caps, web_session: { sites: [{ ...site, write: [{ method: 'GET', path: '/a' }] }] } }, '"method"');
+  has({ network: net, capabilities: caps, web_session: { sites: [{ ...site, write: [{ method: 'POST', path: '/a/../b' }] }] } }, '"path"');
+  has({ network: [{ url: 'https://www.youtube.com', purpose: 'Plays the videos you pick.' }], capabilities: caps,
+    web_session: { sites: [{ origin: 'https://www.youtube.com', sign_in_url: 'https://www.youtube.com/', cookie: 'SID' }] } }, 'Google or YouTube');
+});
+
+test('SDK web.* checks the site, needs webSession, and net.fetch passes session', async () => {
+  const on = sdkWith((m) => (m === 'getContext' ? { result: { features: ['net', 'webSession'] } } : m === 'web.signIn' || m === 'web.state' ? { result: { signedIn: true } } : { result: {} }));
+  const B = on.Batiyao;
+  assert.strictEqual(await code(B.web.signIn({ site: 'http://news.example.com' })), 'INVALID');
+  assert.strictEqual(await code(B.web.signIn({ site: 'https://news.example.com/login' })), 'INVALID');
+  assert.deepStrictEqual(await B.web.signIn({ site: 'https://news.example.com/' }), { signedIn: true });
+  assert.strictEqual(on.sent.find((x) => x.method === 'web.signIn').params.site, 'https://news.example.com');
+  assert.deepStrictEqual(await B.web.state({ site: 'https://news.example.com' }), { signedIn: true });
+  await B.web.signOut({ site: 'https://news.example.com' });
+  assert.ok(on.sent.some((x) => x.method === 'web.signOut'));
+  await B.net.fetch('https://news.example.com/a', { session: true });
+  assert.strictEqual(on.sent.find((x) => x.method === 'net.fetch').params.session, true);
+  assert.strictEqual(await code(B.net.fetch('https://news.example.com/a', { session: 'yes' })), 'INVALID');
+  assert.strictEqual(await B.supports('webSession'), true);
+  const older = sdkWith((m) => (m === 'getContext' ? { result: { features: ['net'] } } : { result: {} }));
+  assert.strictEqual(await code(older.Batiyao.web.signIn({ site: 'https://news.example.com' })), 'UNKNOWN_METHOD');
+  assert.ok(!older.sent.some((x) => x.method.startsWith('web.')));
 });
